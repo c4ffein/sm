@@ -18,13 +18,20 @@ sm - Simple Mail client
     "username": "XX"
     "password": "XX"
     "sender_name": "Jane Doe"  (optional, From: display name for send)
-    "pinned_imap_certificate_sha256": "XX"
+    "pinned_imap_certificate_sha256": ["/home/you/.local/bin/tls-pin-get", "imap.example.com:993"]
     "smtp_ssl_host": "XX"
     "smtp_ssl_port": 587
-    "pinned_smtp_certificate_sha256": "XX"
+    "pinned_smtp_certificate_sha256": ["/home/you/.local/bin/tls-pin-get", "smtp.example.com:587"]
     "local_store_path": "XX"
     "ssl_cafile": "/optional/override"  (overrides global)
     "folder_presets": {"business": ["Work", "Projects"], "personal": ["INBOX"]}  (optional, for read UI)
+  - a pinned certificate is not a hash but a command that prints some, as a list: full path, then arguments
+    the example is tls-pin-get, from https://github.com/c4ffein/crypto
+    - run as it is (no shell, no ~), when a connection needs it, once per run
+    - must exit with 0 and print SHA256 hashes, one per line: any of them is accepted
+    - no connection when it fails, prints nothing, or prints anything else
+    - whoever can edit the config file can run commands as you: keep it 0600
+    - a hash that never changes: ["/bin/echo", "sha256_hash_of_the_der_certificate"]
 ───────────────────────
 - sm send recipient=a@b.com [recipient=...] [cc=...] (subject=title|subject-answer=orig)
       (body=text|body-file=path) [account=name] [file=path] [in-reply-to=<id>] [references="<id1> <id2>"]

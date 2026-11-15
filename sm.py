@@ -32,6 +32,7 @@ from email.policy import SMTP as SMTP_POLICY
 from email.policy import default as DEFAULT_POLICY
 from email.utils import formataddr, getaddresses, make_msgid, parsedate_to_datetime
 from enum import Enum
+from functools import cache
 from hashlib import sha256
 from imaplib import IMAP4_SSL
 from json import JSONDecodeError, dumps, loads
@@ -64,6 +65,10 @@ LOCK_PATH = Path.home() / ".config" / "sm" / ".lock"
 
 SYNC_BATCH_SIZE = 50  # UIDs per FETCH — trades round-trips for response memory peak.
 SYNC_BATCH_BYTES = 50 * 1024 * 1024  # Max bytes per batched FETCH response. Cap on peak memory.
+
+HEX_CHARS = frozenset("0123456789abcdef")
+PIN_COMMAND_TIMEOUT = 10  # seconds
+PIN_COMMAND_MAX_PINS = 16  # the old and the new certificate overlap during a rotation: a few, never many
 
 colors = {"RED": "31", "GREEN": "32", "PURP": "34", "DIM": "90", "WHITE": "39"}
 Color = Enum("Color", [(k, f"\033[{v}m") for k, v in colors.items()])
@@ -331,14 +336,17 @@ def make_pinned_ssl_context(pinned_sha_256, cafile=None, capath=None, cadata=Non
     """
     Returns an instance of a subclass of SSLContext that uses a subclass of SSLSocket
     that actually verifies the sha256 of the certificate during the TLS handshake
+    pinned_sha_256 is a hex digest, or several of them: any is accepted (certificates overlap during a rotation)
     Tested with `python-version: [3.8, 3.9, 3.10, 3.11, 3.12, 3.13]`
     Original code can be found at https://github.com/c4ffein/python-snippets
     """
 
+    pinned = frozenset((pinned_sha_256,) if isinstance(pinned_sha_256, str) else pinned_sha_256)
+
     class PinnedSSLSocket(SSLSocket):
         def check_pinned_cert(self):
             der_cert_bin = self.getpeercert(True)
-            if sha256(der_cert_bin).hexdigest() != pinned_sha_256:
+            if sha256(der_cert_bin).hexdigest() not in pinned:
                 raise SSLCertVerificationError("Incorrect certificate checksum")
 
         def do_handshake(self, *args, **kwargs):
@@ -375,6 +383,50 @@ def make_pinned_ssl_context(pinned_sha_256, cafile=None, capath=None, cadata=Non
 
 class SMException(Exception):
     pass
+
+
+def validate_pin_command(value, label):
+    """
+    A configured certificate is a command, as a list (an argv), that prints the SHA256s to accept: see resolve_pins.
+    Returned as a tuple (hashable: resolve_pins caches on it).
+    """
+    if not isinstance(value, list):
+        raise SMException(f"{label} must be a command (list of strings), got {type(value).__name__}")
+    if not value or not all(isinstance(arg, str) and arg and "\0" not in arg for arg in value):
+        raise SMException(f"{label} command must be a non-empty list of non-empty strings")
+    return tuple(value)
+
+
+@cache
+def resolve_pins(command):
+    """
+    The SHA256 pins to accept for a certificate, as a tuple: what its configured command (an argv tuple) prints.
+    It is run as it is, without a shell, once per run, when a connection needs it. What is expected is what
+    tls-pin-get (https://github.com/c4ffein/crypto) does: exit code 0, and one SHA256 per line on stdout.
+    Anything else (a failure, no pin, a line that is not a SHA256) is an error: no connection is made.
+    """
+    shown = " ".join(command)
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=PIN_COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        raise SMException(f"Pin command timed out after {PIN_COMMAND_TIMEOUT}s: {shown}") from e
+    except (OSError, ValueError) as e:
+        raise SMException(f"Pin command could not be run: {shown}: {e}") from e
+    if result.returncode != 0:
+        detail = " ".join(result.stderr.decode(errors="replace").split())[:200]
+        detail = "".join(c if c.isprintable() else "?" for c in detail)
+        raise SMException(f"Pin command failed (exit code {result.returncode}): {shown}{detail and ': ' + detail}")
+    try:
+        pins = tuple(line.lower() for line in result.stdout.decode("ascii").removesuffix("\n").split("\n"))
+    except UnicodeDecodeError as e:
+        raise SMException(f"Pin command printed something that is not a SHA256: {shown}") from e
+    if pins == ("",):
+        raise SMException(f"Pin command printed no pin: {shown}")
+    if len(pins) > PIN_COMMAND_MAX_PINS:
+        raise SMException(f"Pin command printed more than {PIN_COMMAND_MAX_PINS} pins: {shown}")
+    if any(len(pin) != 64 or any(c not in HEX_CHARS for c in pin) for pin in pins):
+        raise SMException(f"Pin command printed something that is not a SHA256: {shown}")
+    return pins
 
 
 def raise_smexception_on_connection_error(func):
@@ -525,10 +577,11 @@ class MailConnectionInfos:
     name: str = None
     imap_ssl_host: str = None
     imap_ssl_port: int = None
-    pinned_imap_certificate_sha256: str = None
+    # Not a hash but the command (argv tuple) that prints the SHA256s to accept: see resolve_pins.
+    pinned_imap_certificate_sha256: tuple = None
     smtp_ssl_host: str = None
     smtp_ssl_port: int = None
-    pinned_smtp_certificate_sha256: str = None
+    pinned_smtp_certificate_sha256: tuple = None  # Same, for SMTP
     username: str = None
     password: str = None
     # Optional From: display name for outgoing mail ("Jane Doe <user@host>");
@@ -547,7 +600,20 @@ class MailConnectionInfos:
         invalid = set(d.keys()) - valid
         if invalid:
             raise SMException(f"Wrong argument for account in config: {', '.join(invalid)}")
-        return cls(**d)
+        pin_commands = {
+            key: validate_pin_command(d[key], key)
+            for key in ("pinned_imap_certificate_sha256", "pinned_smtp_certificate_sha256")
+            if d.get(key) is not None
+        }
+        return cls(**{**d, **pin_commands})
+
+    def pins(self, protocol):
+        """The SHA256 pins to accept for the imap or smtp server of this account: see resolve_pins."""
+        key = f"pinned_{protocol}_certificate_sha256"
+        command = getattr(self, key)
+        if not command:
+            raise SMException(f"Certificate pinning not configured: add '{key}' to account {self.name} in config")
+        return resolve_pins(command)
 
 
 def list_attachments(msg):
@@ -795,7 +861,7 @@ def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
     Returns (server_state, new_count).
     server_state = {content_hash: [{"folder": ..., "uid": ...}, ...]}
     """
-    ssl_context = make_pinned_ssl_context(account.pinned_imap_certificate_sha256, cafile=account.ssl_cafile)
+    ssl_context = make_pinned_ssl_context(account.pins("imap"), cafile=account.ssl_cafile)
     mail = IMAP4_SSL(account.imap_ssl_host, account.imap_ssl_port, ssl_context=ssl_context)
     mail.login(account.username, account.password)
 
@@ -995,6 +1061,7 @@ def sync_emails(account: MailConnectionInfos, ctx: Context, auto_apply=False, ma
 
     Producer-only: appends to ctx.errors as things go wrong. The caller (e.g. main) decides when
     and how to render those — see _summarize_errors."""
+    account.pins("imap")  # A pin command that fails is not a transient error: raise before the retry loop (cached)
     while True:
         last_exc = None
         for attempt in range(max_silent_retries + 1):
@@ -1048,7 +1115,7 @@ def resync_internaldate(account: MailConnectionInfos, ctx: Context):
             print(f"  {account.name}: nothing to resync (all live entries have INTERNALDATE)")
             return
 
-        ssl_context = make_pinned_ssl_context(account.pinned_imap_certificate_sha256, cafile=account.ssl_cafile)
+        ssl_context = make_pinned_ssl_context(account.pins("imap"), cafile=account.ssl_cafile)
         mail = IMAP4_SSL(account.imap_ssl_host, account.imap_ssl_port, ssl_context=ssl_context)
         mail.login(account.username, account.password)
         try:
@@ -1460,10 +1527,9 @@ def send_email(
         references=references,
     )
 
+    pins = account_config.pins("smtp")  # Out of the try: what is wrong with a pin command is not a TLS error
     try:
-        ssl_context = make_pinned_ssl_context(
-            account_config.pinned_smtp_certificate_sha256, cafile=account_config.ssl_cafile
-        )
+        ssl_context = make_pinned_ssl_context(pins, cafile=account_config.ssl_cafile)
     except Exception as e:
         raise SMException(f"Verified TLS Error: {e}") from e
 
@@ -1763,10 +1829,9 @@ def send_patch_series(account_config, recipients, patch_paths, ctx: Context, dry
             print(msg_bytes.decode("utf-8", "replace"))
         return [b for _, b in built]
 
+    pins = account_config.pins("smtp")  # Out of the try: what is wrong with a pin command is not a TLS error
     try:
-        ssl_context = make_pinned_ssl_context(
-            account_config.pinned_smtp_certificate_sha256, cafile=account_config.ssl_cafile
-        )
+        ssl_context = make_pinned_ssl_context(pins, cafile=account_config.ssl_cafile)
     except Exception as e:
         raise SMException(f"Verified TLS Error: {e}") from e
 
@@ -2894,13 +2959,20 @@ def usage(wrong_config=False, wrong_command=False):
         '    "username": "XX"',
         '    "password": "XX"',
         '    "sender_name": "Jane Doe"  (optional, From: display name for send)',
-        '    "pinned_imap_certificate_sha256": "XX"',
+        '    "pinned_imap_certificate_sha256": ["/home/you/.local/bin/tls-pin-get", "imap.example.com:993"]',
         '    "smtp_ssl_host": "XX"',
         '    "smtp_ssl_port": 587',
-        '    "pinned_smtp_certificate_sha256": "XX"',
+        '    "pinned_smtp_certificate_sha256": ["/home/you/.local/bin/tls-pin-get", "smtp.example.com:587"]',
         '    "local_store_path": "XX"',
         '    "ssl_cafile": "/optional/override"  (overrides global)',
         '    "folder_presets": {"business": ["Work", "Projects"], "personal": ["INBOX"]}  (optional, for read UI)',
+        "  - a pinned certificate is not a hash but a command that prints some, as a list: full path, then arguments",
+        "    the example is tls-pin-get, from https://github.com/c4ffein/crypto",
+        "    - run as it is (no shell, no ~), when a connection needs it, once per run",
+        "    - must exit with 0 and print SHA256 hashes, one per line: any of them is accepted",
+        "    - no connection when it fails, prints nothing, or prints anything else",
+        "    - whoever can edit the config file can run commands as you: keep it 0600",
+        '    - a hash that never changes: ["/bin/echo", "sha256_hash_of_the_der_certificate"]',
         "───────────────────────",
         "- sm send recipient=a@b.com [recipient=...] [cc=...] (subject=title|subject-answer=orig)",
         '      (body=text|body-file=path) [account=name] [file=path] [in-reply-to=<id>] [references="<id1> <id2>"]',
@@ -2916,7 +2988,7 @@ def usage(wrong_config=False, wrong_command=False):
         "  verbose= accepts 0/1/2 or error/info/debug (applies to all commands)",
         "You need to generate an app specific password for gmail or other mail clients",
     ]
-    red_indexes = (list(range(2, 19)) if wrong_config else []) + ([20] if wrong_command else [])
+    red_indexes = (list(range(2, 26)) if wrong_config else []) + ([27] if wrong_command else [])
     output_lines = [f"\033[93m{line}\033[0m" if i in red_indexes else line for i, line in enumerate(output_lines)]
     print("\n" + "\n".join(output_lines) + "\n")
     return -1
@@ -3052,6 +3124,8 @@ def main():
         return usage(wrong_config=True)
     try:
         mail_connections_infos = [MailConnectionInfos.from_dict(s) for s in config["accounts"]]
+    except SMException:
+        raise  # There is a config file, and it is not what we expect: say what is wrong with it
     except Exception:
         return usage(wrong_config=True)
     global_ssl_cafile = config.get("ssl_cafile")

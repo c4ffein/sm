@@ -45,10 +45,12 @@ from sm import (
     is_live,
     kiss_extract_text_from_eml,
     list_attachments,
+    make_pinned_ssl_context,
     parse_authentication_results,
     parse_format_patch,
     parse_list_response,
     prepare_reply,
+    resolve_pins,
     safe_str,
     save_attachment_bytes,
     send_email,
@@ -667,6 +669,180 @@ class TestMailConnectionInfos(unittest.TestCase):
     def test_from_dict_empty(self):
         info = MailConnectionInfos.from_dict({})
         self.assertIsNone(info.name)
+
+
+class TestPinCommand(unittest.TestCase):
+    """A pinned certificate is configured as a command that prints the SHA256 pins to accept"""
+
+    IMAP, SMTP = "pinned_imap_certificate_sha256", "pinned_smtp_certificate_sha256"
+
+    @staticmethod
+    def sh(script):
+        return ("/bin/sh", "-c", script)
+
+    def test_config_accepts_commands(self):
+        """Commands are kept as they are, and not run when the config is loaded"""
+        info = MailConnectionInfos.from_dict(
+            {
+                self.IMAP: ["/nonexistent/tls-pin-get", "imap.example.com:993"],
+                self.SMTP: ["/nonexistent/tls-pin-get", "smtp.example.com:587"],
+            }
+        )
+        self.assertEqual(info.pinned_imap_certificate_sha256, ("/nonexistent/tls-pin-get", "imap.example.com:993"))
+        self.assertEqual(info.pinned_smtp_certificate_sha256, ("/nonexistent/tls-pin-get", "smtp.example.com:587"))
+
+    def test_config_rejects_what_is_not_a_command(self):
+        """A hash, as it used to be, included"""
+        for key in (self.IMAP, self.SMTP):
+            for value, name in ((123, "int"), ("a" * 64, "str"), ({"command": ["cmd"]}, "dict")):
+                with self.subTest(key=key, value=value), self.assertRaises(SMException) as cm:
+                    MailConnectionInfos.from_dict({"name": "x", key: value})
+                self.assertEqual(str(cm.exception), f"{key} must be a command (list of strings), got {name}")
+
+    def test_config_rejects_bad_commands(self):
+        for key in (self.IMAP, self.SMTP):
+            for command in ([], [""], ["cmd", 1], ["cmd", ["nested"]], ["cmd", "a\0b"]):
+                with self.subTest(key=key, command=command), self.assertRaises(SMException) as cm:
+                    MailConnectionInfos.from_dict({"name": "x", key: command})
+                self.assertEqual(str(cm.exception), f"{key} command must be a non-empty list of non-empty strings")
+
+    def test_main_says_what_is_wrong_with_the_config(self):
+        """A config that still holds a hash is not answered with the bare usage"""
+        import json
+
+        with tempfile.TemporaryDirectory() as d:
+            config_path = Path(d) / "config.json"
+            config_path.write_text(json.dumps({"accounts": [{"name": "x", self.IMAP: "a" * 64}]}))
+            with patch.object(sm, "CONFIG_PATH", config_path), patch.object(sm, "argv", ["sm", "sync"]):
+                with self.assertRaises(SMException) as cm:
+                    sm.main()
+        self.assertEqual(str(cm.exception), f"{self.IMAP} must be a command (list of strings), got str")
+
+    def test_not_configured(self):
+        info = MailConnectionInfos.from_dict({"name": "work", self.IMAP: ["/bin/echo", "a" * 64]})
+        self.assertEqual(info.pins("imap"), ("a" * 64,))
+        with self.assertRaises(SMException) as cm:
+            info.pins("smtp")
+        self.assertEqual(
+            str(cm.exception), f"Certificate pinning not configured: add '{self.SMTP}' to account work in config"
+        )
+
+    def test_static_pin(self):
+        """A hash that never changes is still possible: echo"""
+        self.assertEqual(resolve_pins(("/bin/echo", "a" * 64)), ("a" * 64,))
+
+    def test_command_one_pin(self):
+        self.assertEqual(resolve_pins(self.sh(f"echo {'a' * 64}")), ("a" * 64,))
+
+    def test_command_several_pins(self):
+        """All of them are accepted: the old and the new certificate overlap during a rotation"""
+        pins = resolve_pins(self.sh(f"printf '%s\\n' {'a' * 64} {'B' * 64}"))
+        self.assertEqual(pins, ("a" * 64, "b" * 64))
+
+    def test_command_receives_arguments_without_a_shell(self):
+        with patch("sm.subprocess.run") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess([], 0, stdout=b"c" * 64 + b"\n", stderr=b"")
+            self.assertEqual(resolve_pins(("tls-pin-get", "host; rm -rf $HOME")), ("c" * 64,))
+        self.assertEqual(mock_run.call_args.args, (("tls-pin-get", "host; rm -rf $HOME"),))
+        self.assertNotIn("shell", mock_run.call_args.kwargs)
+
+    def test_command_is_run_once(self):
+        with patch("sm.subprocess.run") as mock_run:
+            mock_run.return_value = subprocess.CompletedProcess([], 0, stdout=b"d" * 64 + b"\n", stderr=b"")
+            resolve_pins(("tls-pin-get", "run-once.example:993"))
+            resolve_pins(("tls-pin-get", "run-once.example:993"))
+        self.assertEqual(mock_run.call_count, 1)
+
+    def test_command_failures(self):
+        cases = {
+            "exit 1": "Pin command failed (exit code 1): /bin/sh -c exit 1",
+            "echo 'no pin for x' >&2; exit 1": (
+                "Pin command failed (exit code 1): /bin/sh -c echo 'no pin for x' >&2; exit 1: no pin for x"
+            ),
+            f"echo {'a' * 64}; exit 3": f"Pin command failed (exit code 3): /bin/sh -c echo {'a' * 64}; exit 3",
+            "true": "Pin command printed no pin: /bin/sh -c true",
+            "echo": "Pin command printed no pin: /bin/sh -c echo",
+        }
+        for script, message in cases.items():
+            with self.subTest(script=script), self.assertRaises(SMException) as cm:
+                resolve_pins(self.sh(script))
+            self.assertEqual(str(cm.exception), message)
+
+    def test_command_output_that_is_not_pins(self):
+        """One bad line and nothing is accepted, the valid lines included"""
+        scripts = (
+            f"echo {'a' * 63}",
+            f"echo {'a' * 65}",
+            f"echo {'g' * 64}",
+            f"echo ' {'a' * 64}'",
+            f"echo {'a' * 64}; echo",
+            f"echo {'a' * 64}; echo not-a-pin",
+            f"printf '{'a' * 64}\\r\\n'",
+            f"printf '{'a' * 63}\\351\\n'",
+        )
+        for script in scripts:
+            with self.subTest(script=script), self.assertRaises(SMException) as cm:
+                resolve_pins(self.sh(script))
+            self.assertIn("Pin command printed something that is not a SHA256", str(cm.exception))
+
+    def test_command_too_many_pins(self):
+        with self.assertRaises(SMException) as cm:
+            resolve_pins(self.sh(f"for i in $(seq 17); do echo {'a' * 64}; done"))
+        self.assertIn("Pin command printed more than 16 pins", str(cm.exception))
+
+    def test_command_not_found(self):
+        with self.assertRaises(SMException) as cm:
+            resolve_pins(("/nonexistent/tls-pin-get", "imap.example.com:993"))
+        self.assertIn("Pin command could not be run: /nonexistent/tls-pin-get imap.example.com:993", str(cm.exception))
+
+    def test_command_timeout(self):
+        with patch("sm.subprocess.run", side_effect=subprocess.TimeoutExpired("cmd", 10)):
+            with self.assertRaises(SMException) as cm:
+                resolve_pins(("tls-pin-get", "timeout.example:993"))
+        self.assertEqual(str(cm.exception), "Pin command timed out after 10s: tls-pin-get timeout.example:993")
+
+    def test_failing_command_means_no_smtp_connection(self):
+        account = MailConnectionInfos(name="x", username="u@x", pinned_smtp_certificate_sha256=self.sh("exit 1"))
+        with tempfile.TemporaryDirectory() as d:
+            patch_path = Path(d) / "0001.patch"
+            patch_path.write_bytes(_PATCH_ASCII)
+            sends = (
+                lambda: send_email(account, ["a@b.c"], "s", "m", Context()),
+                lambda: send_patch_series(account, ["a@b.c"], [str(patch_path)], Context()),
+            )
+            for send in sends:
+                with patch("sm.SMTP") as mock_smtp, self.assertRaises(SMException) as cm:
+                    send()
+                self.assertEqual(str(cm.exception), "Pin command failed (exit code 1): /bin/sh -c exit 1")
+                mock_smtp.assert_not_called()
+
+    def test_failing_command_means_no_imap_connection_and_no_retry(self):
+        """sync retries on what may be transient: a pin command that fails is not, and is run once"""
+        account = MailConnectionInfos(name="x", pinned_imap_certificate_sha256=("tls-pin-get", "fails.example:993"))
+        failed = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"no pin")
+        for action in (sm.sync_emails, sm.resync_internaldate):
+            with tempfile.TemporaryDirectory() as d, patch.object(sm, "LOCK_PATH", Path(d) / "lock"):
+                account.local_store_path = str(Path(d) / "store")
+                with Store(account.local_store_path) as store:  # a live entry without INTERNALDATE, for resync
+                    store.messages["h"] = {"history": [{"folder": "INBOX", "uid": 1}]}
+                    store.save()
+                with (
+                    patch("sm.subprocess.run", return_value=failed) as mock_run,
+                    patch("sm.IMAP4_SSL") as mock_imap,
+                    patch("builtins.input") as mock_input,
+                    self.assertRaises(SMException) as cm,
+                ):
+                    action(account, Context())
+            self.assertIn("Pin command failed (exit code 1): tls-pin-get fails.example:993", str(cm.exception))
+            self.assertEqual(mock_run.call_count, 1)
+            mock_imap.assert_not_called()
+            mock_input.assert_not_called()
+
+    def test_pinned_context_accepts_one_or_several_pins(self):
+        for pins in ("a" * 64, ("a" * 64, "b" * 64), []):
+            with self.subTest(pins=pins):
+                context = make_pinned_ssl_context(pins)
+                self.assertTrue(context.check_hostname)
 
 
 class TestStore(unittest.TestCase):
@@ -1812,7 +1988,7 @@ class TestSendEmailIntegration(unittest.TestCase):
             password="hunter2",
             smtp_ssl_host="localhost",  # must match cert CN
             smtp_ssl_port=port,
-            pinned_smtp_certificate_sha256=self.cert_sha256,
+            pinned_smtp_certificate_sha256=("/bin/echo", self.cert_sha256),
             ssl_cafile=str(self.cert_path),  # trust our self-signed CA
         )
 
@@ -1993,9 +2169,16 @@ class TestSendEmailIntegration(unittest.TestCase):
     def test_wrong_pinned_cert_rejected(self):
         # Pin a SHA256 that doesn't match — TLS handshake should fail before AUTH.
         account = self._make_account(self.fake.port)
-        account.pinned_smtp_certificate_sha256 = "0" * 64
+        account.pinned_smtp_certificate_sha256 = ("/bin/echo", "0" * 64)
         with self.assertRaises(SMException):
             send_email(account, ["a@b.c"], "s", "m", Context())
+
+    def test_any_of_several_pins_accepted(self):
+        # The command prints two pins (a rotation): the one that is served is enough.
+        account = self._make_account(self.fake.port)
+        account.pinned_smtp_certificate_sha256 = ("/bin/echo", f"{'0' * 64}\n{self.cert_sha256}")
+        send_email(account, ["recipient@example.com"], "Hello", "body text", Context())
+        self.assertEqual(self.fake.rcpts, ["recipient@example.com"])
 
     def _write_patches(self, d):
         p1 = Path(d) / "0001.patch"
@@ -2368,7 +2551,7 @@ class TestSyncIntegration(unittest.TestCase):
             password="hunter2",
             imap_ssl_host="localhost",
             imap_ssl_port=self.imap.port,
-            pinned_imap_certificate_sha256=self.cert_sha256,
+            pinned_imap_certificate_sha256=("/bin/echo", self.cert_sha256),
             local_store_path=str(self.tmppath / "store"),
             ssl_cafile=str(self.cert_path),
         )
@@ -3833,7 +4016,7 @@ class TestSyncEmailsIsProducerOnly(unittest.TestCase):
             password="p",
             imap_ssl_host="localhost",
             imap_ssl_port=self.imap.port,
-            pinned_imap_certificate_sha256=self.cert_sha256,
+            pinned_imap_certificate_sha256=("/bin/echo", self.cert_sha256),
             local_store_path=str(self.tmppath / "store"),
             ssl_cafile=str(self.cert_path),
         )
