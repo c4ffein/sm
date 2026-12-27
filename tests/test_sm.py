@@ -1335,13 +1335,13 @@ class TestDecodeModifiedUTF7(unittest.TestCase):
         self.assertEqual(decode_modified_utf7(b"Caf&AOk-"), "Café")
 
     def test_multiple_codepoints_in_one_escape(self):
-        # 日本 = U+65E5 U+672C → UTF-16BE 65 E5 67 2C → base64 "ZeVnLA"
+        # U+65E5 U+672C → UTF-16BE 65 E5 67 2C → base64 "ZeVnLA"
         # (ZeU = 65 E5; ZeVnLA = 65 E5 67 2C)
-        self.assertEqual(decode_modified_utf7(b"&ZeVnLA-"), "日本")
+        self.assertEqual(decode_modified_utf7(b"&ZeVnLA-"), "\u65e5\u672c")
 
     def test_modified_base64_uses_comma_for_slash(self):
         # U+FF00 → UTF-16BE FF 00 → standard base64 "/wA" → modified ",wA"
-        self.assertEqual(decode_modified_utf7(b"&,wA-"), "＀")
+        self.assertEqual(decode_modified_utf7(b"&,wA-"), "\uff00")
 
     def test_unterminated_escape_falls_back_literal(self):
         # No closing '-' — emit verbatim, do not raise.
@@ -2663,6 +2663,95 @@ class TestSyncIntegration(unittest.TestCase):
         select_errors = [e for e in ctx.errors if e.kind == "select_failed"]
         self.assertEqual(len(select_errors), 1)
         self.assertIn("Broken", select_errors[0].detail)
+
+    def _sync_and_get_locations(self):
+        """Sync, then return ({subject: sorted live folders}, ctx)."""
+        ctx = Context()
+        sm.sync_emails(self._account(), ctx, auto_apply=True, max_silent_retries=0)
+        with Store(self.tmppath / "store") as store:
+            live = {
+                e["subject"]: sorted(h["folder"] for h in e["history"] if not h.get("removed"))
+                for e in store.messages.values()
+            }
+        return live, ctx
+
+    def test_select_failure_does_not_mark_messages_removed(self):
+        work = self.imap.add_folder("Work")
+        self.imap.add_folder("INBOX")
+        work.add(_make_eml("only in work"))
+        self._sync_and_get_locations()
+
+        work.select_status = "NO"
+        live, ctx = self._sync_and_get_locations()
+        self.assertEqual(live, {"only in work": ["Work"]})
+        self.assertEqual([e.kind for e in ctx.errors], ["select_failed"])
+
+        # Once the folder opens again, a real deletion is detected as usual.
+        work.select_status = "OK"
+        work.messages = []
+        live, _ctx = self._sync_and_get_locations()
+        self.assertEqual(live, {"only in work": []})
+
+    def test_select_failure_still_detects_removal_from_other_folders(self):
+        body = _make_eml("in both")
+        work, inbox = self.imap.add_folder("Work"), self.imap.add_folder("INBOX")
+        work.add(body)
+        inbox.add(body)
+        self._sync_and_get_locations()
+
+        work.select_status = "NO"
+        inbox.messages = []
+        live, _ctx = self._sync_and_get_locations()
+        self.assertEqual(live, {"in both": ["Work"]})
+
+    def test_select_failure_with_message_seen_elsewhere_keeps_both(self):
+        body = _make_eml("moved")
+        work, trash = self.imap.add_folder("Work"), self.imap.add_folder("Trash")
+        work.add(body)
+        self._sync_and_get_locations()
+
+        work.select_status = "NO"
+        trash.add(body)
+        live, _ctx = self._sync_and_get_locations()
+        self.assertEqual(live, {"moved": ["Trash", "Work"]})
+
+    def test_folder_no_longer_listed_marks_messages_removed(self):
+        self.imap.add_folder("INBOX")
+        self.imap.add_folder("Work").add(_make_eml("only in work"))
+        self._sync_and_get_locations()
+
+        del self.imap.folders["Work"]
+        live, _ctx = self._sync_and_get_locations()
+        self.assertEqual(live, {"only in work": []})
+
+    def test_folder_turned_noselect_marks_messages_removed(self):
+        # What a server may do when a parent is deleted but its subfolders are kept (RFC 3501 §6.3.4).
+        for flag in ("\\Noselect", "\\NOSELECT", "\\NonExistent"):
+            with self.subTest(flag=flag):
+                parent = f"Work-{flag[1:]}"  # one folder per flag: a recreated one would reuse cached UIDs
+                work = self.imap.add_folder(parent)
+                self.imap.add_folder(f"{parent}/sub")
+                work.add(_make_eml(f"in parent {flag[1:]}"))
+                live, _ctx = self._sync_and_get_locations()
+                self.assertEqual(live[f"in parent {flag[1:]}"], [parent])
+
+                work.flags, work.select_status = [flag], "NO"
+                live, _ctx = self._sync_and_get_locations()
+                self.assertEqual(live[f"in parent {flag[1:]}"], [])
+
+    def test_unparseable_list_line_blocks_removals_for_unlisted_folders_only(self):
+        inbox, work = self.imap.add_folder("INBOX"), self.imap.add_folder("Work")
+        inbox.add(_make_eml("in inbox"))
+        work.add(_make_eml("in work"))
+        self._sync_and_get_locations()
+
+        # "Work" vanishes from the parsed list, but one line was unreadable: it could be that one.
+        del self.imap.folders["Work"]
+        self.imap.add_folder("bad\x01name")
+        inbox.messages = []
+        live, ctx = self._sync_and_get_locations()
+        self.assertEqual(live, {"in inbox": [], "in work": ["Work"]})
+        self.assertEqual([e.kind for e in ctx.errors], ["parse_list"])
 
     def test_uidvalidity_change_invalidates_cache_and_refetches(self):
         body = _make_eml("survives uidvalidity change")

@@ -1,4 +1,4 @@
-#!/usr/bin/env python 
+#!/usr/bin/env python
 
 """
 sm - Simple Mail client
@@ -146,7 +146,7 @@ SAFE_PRINT_CHARS = set(
     "\t\n\r"
     "àâäçéèêëîïôöùûüÿœæÀÂÄÇÉÈÊËÎÏÔÖÙÛÜŸŒÆ"
     "«»\u2018\u2019\u201c\u201d–—…°·"
-    "€£\u00a0"
+    "\u20ac£\u00a0"
 )
 
 
@@ -858,8 +858,10 @@ def _read_uidvalidity(mail):
 @raise_smexception_on_connection_error
 def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
     """Core: connect, iterate all folders/UIDs, download new emails, update index.
-    Returns (server_state, new_count).
+    Returns (server_state, new_count, unverified_folders).
     server_state = {content_hash: [{"folder": ..., "uid": ...}, ...]}
+    unverified_folders = folders whose content we couldn't see this run although they may still exist.
+    Absence from server_state proves nothing for those: `_sync_apply` must not infer removals from it.
     """
     ssl_context = make_pinned_ssl_context(account.pins("imap"), cafile=account.ssl_cafile)
     mail = IMAP4_SSL(account.imap_ssl_host, account.imap_ssl_port, ssl_context=ssl_context)
@@ -868,11 +870,18 @@ def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
     try:
         status, folder_data = mail.list()
         folders = []
+        containers = set()  # \Noselect / \NonExistent: can't hold mail, so a failed SELECT hides nothing
+        list_incomplete = False
         for item in folder_data:
             entry = parse_list_response(item, ctx)
             if entry is None:
-                continue  # specific reason already recorded on ctx by parse_list_response
+                # Specific reason already recorded on ctx by parse_list_response. Empty items are just
+                # what imaplib leaves after a literal, they don't stand for a folder we failed to read.
+                list_incomplete = list_incomplete or bool(item)
+                continue
             folders.append(entry.name_for_select)  # raw form: stable identity for SELECT and index storage
+            if {f.lower() for f in entry.flags} & {"\\noselect", "\\nonexistent"}:
+                containers.add(entry.name_for_select)
         if not folders:
             raise SMException(f"No folders found. Raw response: {folder_data[:3]}...")
 
@@ -887,6 +896,10 @@ def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
 
         server_state = {}
         new_count = 0
+        unverified_folders = set()
+        if list_incomplete:
+            # Any known folder missing from the list may be the one we couldn't parse.
+            unverified_folders |= {folder for folder, _uid in known_uids} - set(folders)
 
         for folder in folders:
             # Defense in depth: also gated at parse_list_response. If this fires, something bypassed the parser.
@@ -897,16 +910,21 @@ def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
                     "unsafe_folder_name",
                     f"folder {folder!r} contains disallowed bytes; refusing to SELECT",
                 )
+                unverified_folders.add(folder)
                 continue
             try:
                 status, messages = mail.select(f'"{folder}"')
                 if status != "OK":
                     ctx.log(f"Skipping folder (select failed): {safe_folder}", Verbosity.DEBUG)
                     ctx.record_error("select_failed", f"SELECT returned {status} for folder {folder!r}")
+                    if folder not in containers:
+                        unverified_folders.add(folder)
                     continue
             except Exception as exc:
                 ctx.log(f"Skipping folder: {safe_folder}", Verbosity.DEBUG)
                 ctx.record_error("select_error", f"SELECT raised {type(exc).__name__} for folder {folder!r}: {exc}")
+                if folder not in containers:
+                    unverified_folders.add(folder)
                 continue
 
             # UIDVALIDITY check: if the server's value differs from what we stored, our cached
@@ -1045,7 +1063,7 @@ def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
                 print()
 
         store.save()  # persist any folder_state updates that didn't trigger a per-message save
-        return server_state, new_count
+        return server_state, new_count, unverified_folders
     finally:
         mail.logout()
 
@@ -1067,8 +1085,8 @@ def sync_emails(account: MailConnectionInfos, ctx: Context, auto_apply=False, ma
         for attempt in range(max_silent_retries + 1):
             try:
                 with Store(account.local_store_path) as store:
-                    server_state, new_count = _fetch_all_emails(account, store, ctx)
-                    _sync_apply(account, store, server_state, new_count, auto_apply, ctx)
+                    server_state, new_count, unverified_folders = _fetch_all_emails(account, store, ctx)
+                    _sync_apply(account, store, server_state, new_count, auto_apply, ctx, unverified_folders)
                 return
             except SMException as exc:
                 last_exc = exc
@@ -1313,7 +1331,7 @@ def is_gone(entry):
     return not is_live(entry)
 
 
-def _sync_apply(account, store, server_state, new_count, auto_apply, ctx):
+def _sync_apply(account, store, server_state, new_count, auto_apply, ctx, unverified_folders=frozenset()):
     """Diff the in-memory `server_state` (just produced by `_fetch_all_emails`) against
     `store.messages`. Surface deletions and moves to the user (or apply silently if `auto_apply`).
 
@@ -1324,6 +1342,9 @@ def _sync_apply(account, store, server_state, new_count, auto_apply, ctx):
     regardless of the gone flag — if you ever need to recover from a misclaim, the bytes are
     still in `mails/<sha256>.eml` and you can grep through them or re-sync to discover the
     current location.
+
+    `unverified_folders` are folders we couldn't look into this run (e.g. SELECT refused). Locations in
+    those are left as they were: not seeing a message there doesn't mean it left.
     """
     if new_count:
         ctx.log(f"  Fetched {new_count} new email(s)", Verbosity.INFO)
@@ -1331,14 +1352,14 @@ def _sync_apply(account, store, server_state, new_count, auto_apply, ctx):
     changelog = []
     for content_hash, entry in store.messages.items():
         subj = safe_str(entry.get("subject", "(no subject)")[:50], allow_newlines=False)
-        if content_hash not in server_state:
+        current_folders = {loc["folder"] for loc in server_state.get(content_hash, [])}
+        previous_folders = {h["folder"] for h in entry.get("history", []) if not h.get("removed")}
+        if not current_folders and not previous_folders & unverified_folders:
             if is_live(entry):
                 changelog.append(("D", content_hash, subj, entry))
         else:
-            current_folders = {loc["folder"] for loc in server_state[content_hash]}
-            previous_folders = {h["folder"] for h in entry.get("history", []) if not h.get("removed")}
             new_folders = current_folders - previous_folders
-            removed_folders = previous_folders - current_folders
+            removed_folders = previous_folders - current_folders - unverified_folders
             if new_folders or removed_folders:
                 prev = (
                     ", ".join(safe_str(f, allow_newlines=False) for f in sorted(removed_folders))
@@ -1394,16 +1415,18 @@ def _sync_apply(account, store, server_state, new_count, auto_apply, ctx):
             for h in entry.get("history", []):
                 h["removed"] = True
         elif kind == "M":
-            current_folders = {loc["folder"] for loc in server_state[content_hash]}
+            # Not in server_state at all: still live in an unverified folder, but left another one.
+            locations = server_state.get(content_hash, [])
+            current_folders = {loc["folder"] for loc in locations}
             # Mirror the fix in `_fetch_all_emails`: only consider live history entries when
             # deciding whether a folder is "already in history." Otherwise a folder we previously
             # left and are now back in (entry has removed=True) wouldn't get a fresh live entry.
-            for loc in server_state[content_hash]:
+            for loc in locations:
                 live_folder_names = {h["folder"] for h in entry.get("history", []) if not h.get("removed")}
                 if loc["folder"] not in live_folder_names:
                     entry.setdefault("history", []).append(loc)
             for h in entry.get("history", []):
-                if h["folder"] not in current_folders:
+                if h["folder"] not in current_folders and h["folder"] not in unverified_folders:
                     h["removed"] = True
 
     store.save()
