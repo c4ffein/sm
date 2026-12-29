@@ -2287,6 +2287,7 @@ class _FakeIMAPMessage:
         self.uid = uid
         self.body = body  # raw RFC822 bytes
         self.internaldate = internaldate
+        self.seen = False
 
 
 class _FakeIMAPFolder:
@@ -2296,6 +2297,8 @@ class _FakeIMAPFolder:
         self.uidvalidity = uidvalidity
         self.select_status = select_status  # "OK" or "NO" to simulate a SELECT failure
         self.select_reason = "mailbox unavailable"  # text sent along with the NO
+        self.search_status = "OK"  # or "NO", sent without any text
+        self.unfetchable = set()  # UIDs that SEARCH returns but that are missing from FETCH responses
         self.messages = []  # _FakeIMAPMessage list, in UID order
         self.fetch_failures_remaining = 0  # connection-drop on this many FETCH calls; decrements per drop
         # UIDs are monotonic per RFC 3501 §2.3.1.1: never reused while UIDVALIDITY stays the same,
@@ -2324,6 +2327,7 @@ class _FakeIMAPServer:
         self.key_path = str(key_path)
         self.folders = {}  # name -> _FakeIMAPFolder
         self.selects = []  # every folder name a client tried to SELECT/EXAMINE
+        self.writable_selects = []  # those opened with SELECT, so read-write
         self.delim = "/"
         self.host = "127.0.0.1"
         self.port = None
@@ -2399,6 +2403,8 @@ class _FakeIMAPServer:
                     elif cmd == "SELECT" or cmd == "EXAMINE":
                         folder_name = rest.strip().strip('"')
                         outer.selects.append(folder_name)
+                        if cmd == "SELECT":
+                            outer.writable_selects.append(folder_name)
                         folder = outer.folders.get(folder_name)
                         if folder is None or folder.select_status != "OK":
                             self._wln(f"{tag} NO {folder.select_reason if folder else 'mailbox unavailable'}")
@@ -2409,7 +2415,8 @@ class _FakeIMAPServer:
                         next_uid = (folder.messages[-1].uid + 1) if folder.messages else 1
                         self._wln(f"* OK [UIDNEXT {next_uid}] Predicted next UID")
                         self.selected = folder
-                        self._wln(f"{tag} OK [READ-WRITE] SELECT completed")
+                        self.writable = cmd == "SELECT"
+                        self._wln(f"{tag} OK [{'READ-WRITE' if self.writable else 'READ-ONLY'}] {cmd} completed")
                     elif cmd == "UID":
                         sub_parts = rest.split(" ", 1)
                         sub = sub_parts[0].upper()
@@ -2417,7 +2424,9 @@ class _FakeIMAPServer:
                         if self.selected is None:
                             self._wln(f"{tag} BAD no folder selected")
                             continue
-                        if sub == "SEARCH":
+                        if sub == "SEARCH" and self.selected.search_status != "OK":
+                            self._wln(f"{tag} NO ")
+                        elif sub == "SEARCH":
                             uids = " ".join(str(m.uid) for m in self.selected.messages)
                             self._wln(f"* SEARCH {uids}".rstrip())
                             self._wln(f"{tag} OK SEARCH completed")
@@ -2466,8 +2475,10 @@ class _FakeIMAPServer:
                             else:
                                 for uid in requested:
                                     msg = next((m for m in self.selected.messages if m.uid == uid), None)
-                                    if msg is None:
+                                    if msg is None or uid in self.selected.unfetchable:
                                         continue
+                                    if self.writable and "RFC822" in _spec:  # RFC 3501 6.4.5: sets \\Seen
+                                        msg.seen = True
                                     seq = self.selected.messages.index(msg) + 1
                                     header = (
                                         f"* {seq} FETCH (UID {msg.uid} "
@@ -2833,6 +2844,48 @@ class TestSyncIntegration(unittest.TestCase):
             self.assertNotIn("\x1b", ctx.errors[0].detail)
             self.assertLess(len(ctx.errors[0].detail), 300)
 
+    def test_sync_and_resync_leave_messages_unread(self):
+        message = self.imap.add_folder("INBOX").add(_make_eml("hello"))
+        self._sync_and_get_locations()
+        self.assertFalse(message.seen)
+
+        with Store(self.tmppath / "store") as store:  # give resync something to fetch
+            for entry in store.messages.values():
+                entry["internaldate"] = None
+            store.save()
+        self.imap.selects.clear()
+        sm.resync_internaldate(self._account(), Context())
+        self.assertEqual(self.imap.selects, ["INBOX"])
+        self.assertEqual(self.imap.writable_selects, [])
+
+    def test_incomplete_fetch_does_not_mark_messages_removed(self):
+        inbox = self.imap.add_folder("INBOX")
+        message = inbox.add(_make_eml("hello"))
+        self._sync_and_get_locations()
+
+        inbox.uidvalidity = 2  # everything is fetched again...
+        inbox.unfetchable = {message.uid}  # ...but doesn't come
+        live, ctx = self._sync_and_get_locations()
+        self.assertEqual(live, {"hello": ["INBOX"]})
+        self.assertIn("fetch_incomplete", [e.kind for e in ctx.errors])
+
+        # Once it can be fetched again, a real deletion is detected as usual.
+        inbox.unfetchable = set()
+        self._sync_and_get_locations()
+        inbox.messages = []
+        live, _ctx = self._sync_and_get_locations()
+        self.assertEqual(live, {"hello": []})
+
+    def test_search_failure_does_not_mark_messages_removed(self):
+        inbox = self.imap.add_folder("INBOX")
+        inbox.add(_make_eml("hello"))
+        self._sync_and_get_locations()
+
+        inbox.search_status = "NO"
+        live, ctx = self._sync_and_get_locations()
+        self.assertEqual(live, {"hello": ["INBOX"]})
+        self.assertEqual([e.kind for e in ctx.errors], ["search_failed"])
+
     def _sync_and_get_changes(self, answer="y"):
         """Sync, then return the [M]/[D] lines shown to the user (legend excluded), without colors."""
         out = io.StringIO()
@@ -2849,14 +2902,14 @@ class TestSyncIntegration(unittest.TestCase):
         self.assertEqual(self._sync_and_get_changes(), [])
 
         work.messages = []  # label removed
-        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [Work] | [[Gmail]/All Mail] | []"])
+        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [Work] [[Gmail]/All Mail] []"])
 
         work.add(body)  # label added back: nothing was left, so nothing to review
         self.assertEqual(self._sync_and_get_changes(), [])
 
         all_mail.messages, work.messages = [], []  # trashed
         trash.add(body)
-        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [Work, [Gmail]/All Mail] | [] | [[Gmail]/Trash]"])
+        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [Work, [Gmail]/All Mail] [] [[Gmail]/Trash]"])
 
         trash.messages = []  # purged
         self.assertEqual(self._sync_and_get_changes(), ["[D]  hello"])
@@ -2870,7 +2923,7 @@ class TestSyncIntegration(unittest.TestCase):
 
         inbox.messages = []
         work.select_status = "NO"
-        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [INBOX] | [Work (not checked)] | []"])
+        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [INBOX] [Work (not checked)] []"])
 
     def test_changes_still_show_where_a_message_is_after_a_refused_review(self):
         body = _make_eml("hello")
@@ -2880,9 +2933,9 @@ class TestSyncIntegration(unittest.TestCase):
 
         inbox.messages = []
         trash.add(body)
-        self.assertEqual(self._sync_and_get_changes(answer="n"), ["[M]  hello  [INBOX] | [] | [Trash]"])
+        self.assertEqual(self._sync_and_get_changes(answer="n"), ["[M]  hello  [INBOX] [] [Trash]"])
         # The new location was saved by the fetch even though the review was refused.
-        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [INBOX] | [Trash] | []"])
+        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [INBOX] [Trash] []"])
 
     def test_changes_for_a_message_that_comes_back(self):
         inbox = self.imap.add_folder("INBOX")
@@ -2892,13 +2945,13 @@ class TestSyncIntegration(unittest.TestCase):
         messages, inbox.messages = inbox.messages, []
         self.assertEqual(self._sync_and_get_changes(), ["[D]  hello"])
         inbox.messages = messages
-        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [] | [] | [INBOX]"])
+        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [] [] [INBOX]"])
 
     def test_move_colors(self):
         red, white, green, dim = (sm.Color[name].value for name in ("RED", "WHITE", "GREEN", "DIM"))
         self.assertEqual(
             sm._format_move(["a", "b"], ["c"], []),
-            f"{dim}[{red}a, b{dim}]{white} | {dim}[{white}c{dim}]{white} | {dim}[{green}{dim}]{white}",
+            f"{dim}[{red}a, b{dim}]{white} {dim}[{white}c{dim}]{white} {dim}[{green}{dim}]{white}",
         )
 
     def test_uidvalidity_change_invalidates_cache_and_refetches(self):

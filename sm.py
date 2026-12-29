@@ -936,7 +936,8 @@ def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
                 unverified_folders.add(folder)
                 continue
             try:
-                status, messages = mail.select(f'"{folder}"')
+                # Read-only (EXAMINE): fetching a body from a folder opened read-write marks it as \Seen.
+                status, messages = mail.select(f'"{folder}"', readonly=True)
                 if status != "OK":
                     ctx.log(f"Skipping folder (select failed): {safe_folder}", Verbosity.DEBUG)
                     ctx.record_error(
@@ -972,6 +973,12 @@ def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
                 store.folder_states.setdefault(folder, {})["uidvalidity"] = current_uidv
 
             result, data = mail.uid("SEARCH", None, "ALL")
+            if result != "OK":
+                ctx.record_error(
+                    "search_failed", f"SEARCH returned {result} for folder {folder!r}: {_server_reason(data)}"
+                )
+                unverified_folders.add(folder)
+                continue
             if not data[0]:
                 continue
             uids = [int(s) for s in data[0].split()]
@@ -1014,6 +1021,8 @@ def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
                     ctx.record_error("fetch_parse_error", f"folder {folder!r}: {detail}")
                 if len(parsed) < len(batch):
                     # Missing messages self-heal next sync (still in to_fetch), but record so the user sees it.
+                    # Any message we know in this folder may be among them: don't infer removals.
+                    unverified_folders.add(folder)
                     got_uids = {u for u, _, _ in parsed}
                     missing = [u for u in batch if u not in got_uids]
                     preview = missing[:10]
@@ -1177,7 +1186,7 @@ def resync_internaldate(account: MailConnectionInfos, ctx: Context):
                     )
                     continue
                 try:
-                    status, messages = mail.select(f'"{folder}"')
+                    status, messages = mail.select(f'"{folder}"', readonly=True)
                     if status != "OK":
                         ctx.record_error(
                             "select_failed",
@@ -1367,11 +1376,11 @@ def _live_folders(entry):
 
 
 def _format_move(only_before, both, only_now):
-    """[only before] | [before and now] | [only now], in red, white and green, with dim brackets. All three
+    """[only before] [before and now] [only now], in red, white and green, with dim brackets. All three
     are always there, even empty: the position says it all when colors don't show."""
     dim, reset = Color.DIM.value, Color.WHITE.value
     lists = zip((Color.RED, Color.WHITE, Color.GREEN), (only_before, both, only_now), strict=True)
-    return " | ".join(f"{dim}[{color.value}{', '.join(names)}{dim}]{reset}" for color, names in lists)
+    return " ".join(f"{dim}[{color.value}{', '.join(names)}{dim}]{reset}" for color, names in lists)
 
 
 def _sync_apply(
