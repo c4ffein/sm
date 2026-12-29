@@ -855,6 +855,12 @@ def _read_uidvalidity(mail):
         return None
 
 
+def _server_reason(data):
+    """Printable, length-capped form of the text a server sent along with a NO/BAD (untrusted)."""
+    text = b" ".join(d for d in data or [] if isinstance(d, bytes | bytearray)).decode("utf-8", "replace")
+    return safe_str(text[:200], allow_newlines=False) or "(no reason given)"
+
+
 @raise_smexception_on_connection_error
 def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
     """Core: connect, iterate all folders/UIDs, download new emails, update index.
@@ -869,8 +875,9 @@ def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
 
     try:
         status, folder_data = mail.list()
-        folders = []
-        containers = set()  # \Noselect / \NonExistent: can't hold mail, so a failed SELECT hides nothing
+        folders = []  # what we SELECT
+        containers = []  # \Noselect: a name that only holds subfolders, never mail
+        listed = set()  # every name we could parse, whatever its flags
         list_incomplete = False
         for item in folder_data:
             entry = parse_list_response(item, ctx)
@@ -879,11 +886,27 @@ def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
                 # what imaplib leaves after a literal, they don't stand for a folder we failed to read.
                 list_incomplete = list_incomplete or bool(item)
                 continue
-            folders.append(entry.name_for_select)  # raw form: stable identity for SELECT and index storage
-            if {f.lower() for f in entry.flags} & {"\\noselect", "\\nonexistent"}:
-                containers.add(entry.name_for_select)
+            name = entry.name_for_select  # raw form: stable identity for SELECT and index storage
+            listed.add(name)
+            flags = {f.lower() for f in entry.flags}
+            if "\\nonexistent" in flags:
+                # No such mailbox: same as not listed. Implies \Noselect, and is normal for a missing parent
+                # (RFC 9051 §6.3.9.4 and §6.3.9.6). Its subfolders have their own LIST lines.
+                ctx.log(f"Skipping nonexistent folder: {safe_str(name, allow_newlines=False)}", Verbosity.DEBUG)
+            elif "\\noselect" in flags:
+                ctx.log(f"Skipping container folder: {safe_str(name, allow_newlines=False)}", Verbosity.DEBUG)
+                containers.append(entry)
+            else:
+                folders.append(name)
         if not folders:
             raise SMException(f"No folders found. Raw response: {folder_data[:3]}...")
+        if not list_incomplete:  # otherwise the line we couldn't parse may be the subfolder
+            # Check the names, not \HasChildren: it may be set with no child listed (RFC 9051 §7.3.1).
+            existing = [*folders, *(c.name_for_select for c in containers)]
+            for container in containers:
+                name, delim = container.name_for_select, container.delim
+                if not delim or not any(other.startswith(name + delim) for other in existing):
+                    ctx.record_error("empty_container", f"folder {name!r} can't hold mail and has no listed subfolders")
 
         # Build reverse lookup: (folder, uid) -> content_hash from existing index.
         # UIDVALIDITY (per-folder, returned on SELECT) gates this cache: if it changes, the
@@ -899,7 +922,7 @@ def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
         unverified_folders = set()
         if list_incomplete:
             # Any known folder missing from the list may be the one we couldn't parse.
-            unverified_folders |= {folder for folder, _uid in known_uids} - set(folders)
+            unverified_folders |= {folder for folder, _uid in known_uids} - listed
 
         for folder in folders:
             # Defense in depth: also gated at parse_list_response. If this fires, something bypassed the parser.
@@ -916,15 +939,16 @@ def _fetch_all_emails(account: MailConnectionInfos, store: Store, ctx: Context):
                 status, messages = mail.select(f'"{folder}"')
                 if status != "OK":
                     ctx.log(f"Skipping folder (select failed): {safe_folder}", Verbosity.DEBUG)
-                    ctx.record_error("select_failed", f"SELECT returned {status} for folder {folder!r}")
-                    if folder not in containers:
-                        unverified_folders.add(folder)
+                    ctx.record_error(
+                        "select_failed",
+                        f"SELECT returned {status} for folder {folder!r}: {_server_reason(messages)}",
+                    )
+                    unverified_folders.add(folder)
                     continue
             except Exception as exc:
                 ctx.log(f"Skipping folder: {safe_folder}", Verbosity.DEBUG)
                 ctx.record_error("select_error", f"SELECT raised {type(exc).__name__} for folder {folder!r}: {exc}")
-                if folder not in containers:
-                    unverified_folders.add(folder)
+                unverified_folders.add(folder)
                 continue
 
             # UIDVALIDITY check: if the server's value differs from what we stored, our cached
@@ -1149,9 +1173,12 @@ def resync_internaldate(account: MailConnectionInfos, ctx: Context):
                     )
                     continue
                 try:
-                    status, _msgs = mail.select(f'"{folder}"')
+                    status, messages = mail.select(f'"{folder}"')
                     if status != "OK":
-                        ctx.record_error("select_failed", f"resync SELECT returned {status} for folder {folder!r}")
+                        ctx.record_error(
+                            "select_failed",
+                            f"resync SELECT returned {status} for folder {folder!r}: {_server_reason(messages)}",
+                        )
                         continue
                 except Exception as exc:
                     ctx.record_error(
