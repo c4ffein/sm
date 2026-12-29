@@ -2295,6 +2295,7 @@ class _FakeIMAPFolder:
         self.flags = list(flags)
         self.uidvalidity = uidvalidity
         self.select_status = select_status  # "OK" or "NO" to simulate a SELECT failure
+        self.select_reason = "mailbox unavailable"  # text sent along with the NO
         self.messages = []  # _FakeIMAPMessage list, in UID order
         self.fetch_failures_remaining = 0  # connection-drop on this many FETCH calls; decrements per drop
         # UIDs are monotonic per RFC 3501 §2.3.1.1: never reused while UIDVALIDITY stays the same,
@@ -2322,6 +2323,7 @@ class _FakeIMAPServer:
         self.cert_path = str(cert_path)
         self.key_path = str(key_path)
         self.folders = {}  # name -> _FakeIMAPFolder
+        self.selects = []  # every folder name a client tried to SELECT/EXAMINE
         self.delim = "/"
         self.host = "127.0.0.1"
         self.port = None
@@ -2396,9 +2398,10 @@ class _FakeIMAPServer:
                         self._wln(f"{tag} OK LIST completed")
                     elif cmd == "SELECT" or cmd == "EXAMINE":
                         folder_name = rest.strip().strip('"')
+                        outer.selects.append(folder_name)
                         folder = outer.folders.get(folder_name)
                         if folder is None or folder.select_status != "OK":
-                            self._wln(f"{tag} NO mailbox unavailable")
+                            self._wln(f"{tag} NO {folder.select_reason if folder else 'mailbox unavailable'}")
                             continue
                         self._wln(f"* {len(folder.messages)} EXISTS")
                         self._wln("* 0 RECENT")
@@ -2752,6 +2755,83 @@ class TestSyncIntegration(unittest.TestCase):
         live, ctx = self._sync_and_get_locations()
         self.assertEqual(live, {"in inbox": [], "in work": ["Work"]})
         self.assertEqual([e.kind for e in ctx.errors], ["parse_list"])
+
+    def test_noselect_parent_is_skipped_silently_and_subfolder_syncs(self):
+        # As sent by Gmail for a label named "recruiters /co-opting" with no "recruiters " label.
+        for name in ("[Gmail]", "recruiters "):
+            self.imap.add_folder(name, flags=("\\HasChildren", "\\Noselect"), select_status="NO")
+        self.imap.add_folder("[Gmail]/All Mail")
+        self.imap.add_folder("recruiters /co-opting").add(_make_eml("in subfolder"))
+        live, ctx = self._sync_and_get_locations()
+        self.assertEqual(live, {"in subfolder": ["recruiters /co-opting"]})
+        self.assertEqual(ctx.errors, [])
+        self.assertEqual(self.imap.selects, ["[Gmail]/All Mail", "recruiters /co-opting"])
+
+    def test_noselect_without_subfolders_is_reported_but_not_opened(self):
+        self.imap.add_folder("INBOX")
+        self.imap.add_folder("empty", flags=("\\HasChildren", "\\Noselect"))  # the flag alone isn't trusted
+        self.imap.add_folder("empty-lookalike")
+        self.imap.add_folder("parent", flags=("\\Noselect",))
+        self.imap.add_folder("parent/gone", flags=("\\NonExistent",))  # doesn't count as a subfolder
+        _live, ctx = self._sync_and_get_locations()
+        self.assertEqual([e.kind for e in ctx.errors], ["empty_container"] * 2)
+        self.assertIn("'empty'", ctx.errors[0].detail)
+        self.assertIn("'parent'", ctx.errors[1].detail)
+        self.assertEqual(self.imap.selects, ["INBOX", "empty-lookalike"])
+
+    def test_noselect_without_subfolders_not_reported_when_list_is_incomplete(self):
+        self.imap.add_folder("INBOX")
+        self.imap.add_folder("parent", flags=("\\Noselect",))
+        self.imap.add_folder("parent/bad\x01name")
+        _live, ctx = self._sync_and_get_locations()
+        self.assertEqual([e.kind for e in ctx.errors], ["parse_list"])
+
+    def test_flagged_folder_loses_its_messages_even_when_list_is_incomplete(self):
+        self.imap.add_folder("INBOX")
+        for flag in ("\\Noselect", "\\NonExistent"):
+            self.imap.add_folder(f"was-{flag[1:]}").add(_make_eml(flag[1:]))
+        self._sync_and_get_locations()
+
+        for flag in ("\\Noselect", "\\NonExistent"):
+            self.imap.folders[f"was-{flag[1:]}"].flags = [flag]
+        self.imap.add_folder("bad\x01name")
+        live, _ctx = self._sync_and_get_locations()
+        self.assertEqual(live, {"Noselect": [], "NonExistent": []})
+
+    def test_nonexistent_is_treated_as_not_listed(self):
+        self.imap.add_folder("INBOX")
+        self.imap.add_folder("leaf").add(_make_eml("in leaf"))
+        self._sync_and_get_locations()
+
+        self.imap.selects.clear()
+        self.imap.folders["leaf"].flags = ["\\NonExistent"]
+        self.imap.add_folder("both", flags=("\\NonExistent", "\\Noselect"))
+        self.imap.add_folder("parent", flags=("\\NonExistent", "\\HasChildren"))
+        self.imap.add_folder("parent/sub").add(_make_eml("in sub"))
+        live, ctx = self._sync_and_get_locations()
+        self.assertEqual(live, {"in leaf": [], "in sub": ["parent/sub"]})
+        self.assertEqual(ctx.errors, [])
+        self.assertEqual(self.imap.selects, ["INBOX", "parent/sub"])
+
+    def test_select_failure_shows_sanitized_server_reason(self):
+        work = self.imap.add_folder("Work")
+        work.add(_make_eml("in work"))
+        self._sync_and_get_locations()
+        with Store(self.tmppath / "store") as store:  # give resync something to fetch
+            for entry in store.messages.values():
+                entry["internaldate"] = None
+            store.save()
+
+        work.select_status = "NO"
+        work.select_reason = "[NOPERM] go \x1b[31maway " + "x" * 500
+        _live, sync_ctx = self._sync_and_get_locations()
+        resync_ctx = Context()
+        sm.resync_internaldate(self._account(), resync_ctx)
+        for ctx in (sync_ctx, resync_ctx):
+            self.assertEqual([e.kind for e in ctx.errors], ["select_failed"])
+            self.assertIn("'Work': [NOPERM] go \ufffd[31maway xxx", ctx.errors[0].detail)
+            self.assertNotIn("\x1b", ctx.errors[0].detail)
+            self.assertLess(len(ctx.errors[0].detail), 300)
 
     def test_uidvalidity_change_invalidates_cache_and_refetches(self):
         body = _make_eml("survives uidvalidity change")
