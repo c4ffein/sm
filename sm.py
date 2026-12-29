@@ -1109,8 +1109,12 @@ def sync_emails(account: MailConnectionInfos, ctx: Context, auto_apply=False, ma
         for attempt in range(max_silent_retries + 1):
             try:
                 with Store(account.local_store_path) as store:
+                    # Before the fetch loop, which adds the locations it discovers to the history.
+                    folders_before = {h: _live_folders(entry) for h, entry in store.messages.items()}
                     server_state, new_count, unverified_folders = _fetch_all_emails(account, store, ctx)
-                    _sync_apply(account, store, server_state, new_count, auto_apply, ctx, unverified_folders)
+                    _sync_apply(
+                        account, store, server_state, new_count, auto_apply, ctx, unverified_folders, folders_before
+                    )
                 return
             except SMException as exc:
                 last_exc = exc
@@ -1358,7 +1362,21 @@ def is_gone(entry):
     return not is_live(entry)
 
 
-def _sync_apply(account, store, server_state, new_count, auto_apply, ctx, unverified_folders=frozenset()):
+def _live_folders(entry):
+    return {h["folder"] for h in entry.get("history", []) if not h.get("removed")}
+
+
+def _format_move(only_before, both, only_now):
+    """[only before] | [before and now] | [only now], in red, white and green, with dim brackets. All three
+    are always there, even empty: the position says it all when colors don't show."""
+    dim, reset = Color.DIM.value, Color.WHITE.value
+    lists = zip((Color.RED, Color.WHITE, Color.GREEN), (only_before, both, only_now), strict=True)
+    return " | ".join(f"{dim}[{color.value}{', '.join(names)}{dim}]{reset}" for color, names in lists)
+
+
+def _sync_apply(
+    account, store, server_state, new_count, auto_apply, ctx, unverified_folders=frozenset(), folders_before=None
+):
     """Diff the in-memory `server_state` (just produced by `_fetch_all_emails`) against
     `store.messages`. Surface deletions and moves to the user (or apply silently if `auto_apply`).
 
@@ -1372,6 +1390,8 @@ def _sync_apply(account, store, server_state, new_count, auto_apply, ctx, unveri
 
     `unverified_folders` are folders we couldn't look into this run (e.g. SELECT refused). Locations in
     those are left as they were: not seeing a message there doesn't mean it left.
+
+    `folders_before` is {content_hash: live folders} as of before the fetch, only used to show the moves.
     """
     if new_count:
         ctx.log(f"  Fetched {new_count} new email(s)", Verbosity.INFO)
@@ -1380,22 +1400,24 @@ def _sync_apply(account, store, server_state, new_count, auto_apply, ctx, unveri
     for content_hash, entry in store.messages.items():
         subj = safe_str(entry.get("subject", "(no subject)")[:50], allow_newlines=False)
         current_folders = {loc["folder"] for loc in server_state.get(content_hash, [])}
-        previous_folders = {h["folder"] for h in entry.get("history", []) if not h.get("removed")}
+        previous_folders = _live_folders(entry)
         if not current_folders and not previous_folders & unverified_folders:
             if is_live(entry):
-                changelog.append(("D", content_hash, subj, entry))
+                changelog.append(("D", content_hash, subj, entry, None))
         else:
             new_folders = current_folders - previous_folders
             removed_folders = previous_folders - current_folders - unverified_folders
             if new_folders or removed_folders:
-                prev = (
-                    ", ".join(safe_str(f, allow_newlines=False) for f in sorted(removed_folders))
-                    if removed_folders
-                    else ""
-                )
-                curr = ", ".join(safe_str(f, allow_newlines=False) for f in sorted(new_folders)) if new_folders else ""
-                desc = f"{prev} -> {curr}" if prev and curr else (f"-> {curr}" if curr else f"{prev} -> (removed)")
-                changelog.append(("M", content_hash, f"{subj}  ({desc})", entry))
+                before = (folders_before or {}).get(content_hash, previous_folders)
+                now = current_folders | (previous_folders & unverified_folders)
+                cells = [
+                    [
+                        safe_str(f, allow_newlines=False) + (" (not checked)" if f in now - current_folders else "")
+                        for f in sorted(folders)
+                    ]
+                    for folders in (before - now, before & now, now - before)
+                ]
+                changelog.append(("M", content_hash, subj, entry, cells))
 
     if not changelog:
         ctx.log(
@@ -1415,9 +1437,11 @@ def _sync_apply(account, store, server_state, new_count, auto_apply, ctx, unveri
     print(f"\n{'─' * term_width}")
     print(f"  {account.name} — {new_count} new, {len(deletions)} deletion(s), {len(moves)} move(s) detected")
     print(f"{'─' * term_width}")
-    for kind, _hash, desc, _entry in changelog:
+    if moves:
+        print(f"  [M]  subject  {_format_move(['only before'], ['before and now'], ['only now'])}")
+    for kind, _hash, subj, _entry, cells in changelog:
         tag = f"{Color.RED.value}[D]{Color.WHITE.value}" if kind == "D" else f"{Color.PURP.value}[M]{Color.WHITE.value}"
-        print(f"  {tag}  {desc}")
+        print(f"  {tag}  {subj}" + (f"  {_format_move(*cells)}" if cells else ""))
     print(f"{'─' * term_width}")
 
     if auto_apply:
@@ -1434,7 +1458,7 @@ def _sync_apply(account, store, server_state, new_count, auto_apply, ctx, unveri
         store.save()
         return
 
-    for kind, content_hash, _desc, entry in changelog:
+    for kind, content_hash, _subj, entry, _cells in changelog:
         if kind == "D":
             # No current location anywhere we synced — mark every live history entry removed.
             # The .eml file stays on disk; resurrection (if the message reappears) is handled

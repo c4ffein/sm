@@ -2833,6 +2833,74 @@ class TestSyncIntegration(unittest.TestCase):
             self.assertNotIn("\x1b", ctx.errors[0].detail)
             self.assertLess(len(ctx.errors[0].detail), 300)
 
+    def _sync_and_get_changes(self, answer="y"):
+        """Sync, then return the [M]/[D] lines shown to the user (legend excluded), without colors."""
+        out = io.StringIO()
+        with redirect_stdout(out), patch("builtins.input", return_value=answer):
+            sm.sync_emails(self._account(), Context(), max_silent_retries=0)
+        lines = [re.sub(r"\x1b\[\d+m", "", line).strip() for line in out.getvalue().splitlines()]
+        return [line for line in lines if line.startswith(("[M]", "[D]")) and "only before" not in line]
+
+    def test_changes_show_folders_before_both_and_now(self):
+        body = _make_eml("hello")
+        all_mail, work, trash = (self.imap.add_folder(n) for n in ("[Gmail]/All Mail", "Work", "[Gmail]/Trash"))
+        all_mail.add(body)
+        work.add(body)
+        self.assertEqual(self._sync_and_get_changes(), [])
+
+        work.messages = []  # label removed
+        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [Work] | [[Gmail]/All Mail] | []"])
+
+        work.add(body)  # label added back: nothing was left, so nothing to review
+        self.assertEqual(self._sync_and_get_changes(), [])
+
+        all_mail.messages, work.messages = [], []  # trashed
+        trash.add(body)
+        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [Work, [Gmail]/All Mail] | [] | [[Gmail]/Trash]"])
+
+        trash.messages = []  # purged
+        self.assertEqual(self._sync_and_get_changes(), ["[D]  hello"])
+
+    def test_changes_flag_folders_that_could_not_be_checked(self):
+        body = _make_eml("hello")
+        inbox, work = self.imap.add_folder("INBOX"), self.imap.add_folder("Work")
+        inbox.add(body)
+        work.add(body)
+        self._sync_and_get_changes()
+
+        inbox.messages = []
+        work.select_status = "NO"
+        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [INBOX] | [Work (not checked)] | []"])
+
+    def test_changes_still_show_where_a_message_is_after_a_refused_review(self):
+        body = _make_eml("hello")
+        inbox, trash = self.imap.add_folder("INBOX"), self.imap.add_folder("Trash")
+        inbox.add(body)
+        self._sync_and_get_changes()
+
+        inbox.messages = []
+        trash.add(body)
+        self.assertEqual(self._sync_and_get_changes(answer="n"), ["[M]  hello  [INBOX] | [] | [Trash]"])
+        # The new location was saved by the fetch even though the review was refused.
+        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [INBOX] | [Trash] | []"])
+
+    def test_changes_for_a_message_that_comes_back(self):
+        inbox = self.imap.add_folder("INBOX")
+        inbox.add(_make_eml("hello"))
+        self._sync_and_get_changes()
+
+        messages, inbox.messages = inbox.messages, []
+        self.assertEqual(self._sync_and_get_changes(), ["[D]  hello"])
+        inbox.messages = messages
+        self.assertEqual(self._sync_and_get_changes(), ["[M]  hello  [] | [] | [INBOX]"])
+
+    def test_move_colors(self):
+        red, white, green, dim = (sm.Color[name].value for name in ("RED", "WHITE", "GREEN", "DIM"))
+        self.assertEqual(
+            sm._format_move(["a", "b"], ["c"], []),
+            f"{dim}[{red}a, b{dim}]{white} | {dim}[{white}c{dim}]{white} | {dim}[{green}{dim}]{white}",
+        )
+
     def test_uidvalidity_change_invalidates_cache_and_refetches(self):
         body = _make_eml("survives uidvalidity change")
         inbox = self.imap.add_folder("INBOX", uidvalidity=1)
